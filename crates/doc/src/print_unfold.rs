@@ -19,11 +19,12 @@
 //! Faces, edges and the base face are kept as points on them in the body's coordinates, as the
 //! other commands that pick edges keep them: the body is a copy that no feature changes.
 
+use cad_geom::print_unfold as geom;
+use cad_values::{Plane, Region2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::brep::{Curve, Loop};
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::Body;
+use solidcraft_kernel::api::record::brep::{Curve, Loop};
 
 use crate::{DocError, Result};
 
@@ -40,10 +41,7 @@ const CURVED: &str = "not supported yet: unfolding a body with curved faces for 
 /// lie on the line through its first and last (such a curve lies on that line all along: a
 /// chamfer's edges are splines of two points).
 fn straight(curve: &Curve, tol: f64) -> bool {
-    let on_line = |pts: &[Vec3]| {
-        let (Some(a), Some(b)) = (pts.first(), pts.last()) else { return false };
-        pts.len() >= 2 && a.dist(*b) > tol && pts.iter().all(|p| p.dist_to_segment(*a, *b) <= tol)
-    };
+    let on_line = |pts: &[Vec3]| geom::on_one_line(pts, tol);
     match curve {
         Curve::Line { .. } => true,
         Curve::Polyline { points } | Curve::Spline { points, .. } => on_line(&points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect::<Vec<_>>()),
@@ -122,7 +120,7 @@ impl PrintUnfoldStamp {
         let near = |a: f64, b: f64, scale: f64| (a - b).abs() <= 1e-7 * scale.abs().max(1e-9);
         self.faces == other.faces
             && self.edges == other.edges
-            && near(self.volume, other.volume, self.volume.abs().max(size.powi(3)))
+            && near(self.volume, other.volume, self.volume.abs().max(size * size * size))
             && near(self.area, other.area, self.area.abs().max(size * size))
             && self.min.dist(other.min) <= 1e-7 * size
             && self.max.dist(other.max) <= 1e-7 * size
@@ -193,16 +191,7 @@ pub struct PrintUnfold {
 }
 
 /// How the two faces at an edge meet.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum EdgeTurn {
-    /// Round the outside of the body: a bend there folds by this angle (radians, the angle
-    /// between the faces' outward normals), toward the material.
-    Outside(f64),
-    /// In an inside corner of the body.
-    Inside,
-    /// In one plane.
-    Flat,
-}
+pub use cad_geom::print_unfold::EdgeTurn;
 
 /// A flat face of the body: its plane (the normal out of the material), its loops as corner
 /// points (the outer one first), and its edges (indices into [`UnfoldGraph::edges`]).
@@ -215,83 +204,33 @@ pub struct UnfoldFace {
 
 impl UnfoldFace {
     pub fn normal(&self) -> Vec3 {
-        self.plane.x.cross(self.plane.y)
-    }
-
-    fn local(&self, p: Vec3) -> Vec2 {
-        let d = p - self.plane.origin;
-        Vec2::new(d.dot(self.plane.x), d.dot(self.plane.y))
+        geom::face_normal(&self.plane)
     }
 
     /// Whether `p` (a point in the face's plane) lies inside the face: inside its outer loop
-    /// and outside its holes (even-odd over all its loops).
+    /// and outside its holes.
     pub(crate) fn contains(&self, p: Vec3) -> bool {
-        let q = self.local(p);
-        let mut inside = false;
-        for lp in &self.loops {
-            let n = lp.len();
-            for i in 0..n {
-                let (Some(a), Some(b)) = (lp.get(i), lp.get((i + 1) % n)) else { continue };
-                let (a, b) = (self.local(*a), self.local(*b));
-                if (a.y > q.y) != (b.y > q.y) && q.x < a.x + (q.y - a.y) / (b.y - a.y) * (b.x - a.x) {
-                    inside = !inside;
-                }
-            }
-        }
-        inside
+        geom::face_contains(&self.plane, &self.loops, p)
     }
 
     /// How far `p` is from the face's boundary.
     pub(crate) fn boundary_distance(&self, p: Vec3) -> f64 {
-        let mut best = f64::INFINITY;
-        for lp in &self.loops {
-            let n = lp.len();
-            for i in 0..n {
-                if let (Some(a), Some(b)) = (lp.get(i), lp.get((i + 1) % n)) {
-                    best = best.min(p.dist_to_segment(*a, *b));
-                }
-            }
-        }
-        best
+        geom::outline_distance(&self.loops, p)
     }
 
-    /// A point well inside the face: of the middles of its corners' triangles, the one farthest
-    /// from its boundary.
+    /// A point well inside the face.
     pub fn inner_point(&self) -> Option<Vec3> {
-        let lp = self.loops.first()?;
-        let n = lp.len();
-        let mut best: Option<(Vec3, f64)> = None;
-        for i in 0..n {
-            for j in 1..n.saturating_sub(1) {
-                let (Some(a), Some(b), Some(c)) = (lp.get(i), lp.get((i + j) % n), lp.get((i + j + 1) % n)) else { continue };
-                let p = (*a + *b + *c) * (1.0 / 3.0);
-                if !self.contains(p) {
-                    continue;
-                }
-                let d = self.boundary_distance(p);
-                if best.is_none_or(|(_, far)| d > far) {
-                    best = Some((p, d));
-                }
-            }
-        }
-        best.map(|(p, _)| p)
+        geom::inner_point(&self.plane, &self.loops)
     }
 
     /// The face as a region in its plane.
     pub fn region(&self) -> Region2 {
-        let mut loops: Vec<(f64, Loop2)> = self
-            .loops
-            .iter()
-            .map(|lp| {
-                let pts: Vec<Vec2> = lp.iter().map(|p| self.local(*p)).collect();
-                let n = pts.len();
-                let area: f64 = (0..n).filter_map(|i| Some(pts.get(i)?.cross(*pts.get((i + 1) % n)?))).sum::<f64>() / 2.0;
-                (area.abs(), Loop2::polygon(&pts))
-            })
-            .collect();
-        loops.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut it = loops.into_iter().map(|(_, lp)| lp);
-        Region2 { outer: it.next().unwrap_or_default(), holes: it.collect() }
+        geom::face_region(&self.plane, &self.loops)
+    }
+
+    /// The unit direction in the face from its edge `edge` into the face.
+    pub(crate) fn inward_from(&self, edge: &UnfoldEdge) -> Option<Vec3> {
+        geom::into_face(self.normal(), edge.ends, |p| self.contains(p))
     }
 }
 
@@ -306,6 +245,11 @@ pub struct UnfoldEdge {
 }
 
 impl UnfoldEdge {
+    /// Its unit direction from its first end to its second.
+    pub fn direction(&self) -> Option<Vec3> {
+        geom::edge_direction(self.ends)
+    }
+
     pub fn middle(&self) -> Vec3 {
         (self.ends.0 + self.ends.1) * 0.5
     }
@@ -522,24 +466,9 @@ impl UnfoldGraph {
     fn turn(&self, e: usize) -> EdgeTurn {
         let Some(edge) = self.edges.get(e) else { return EdgeTurn::Flat };
         let (Some(a), Some(b)) = (self.faces.get(edge.faces.0), self.faces.get(edge.faces.1)) else { return EdgeTurn::Flat };
-        let (na, nb) = (a.normal(), b.normal());
-        let along = edge.ends.1 - edge.ends.0;
-        let Some(d) = along.normalized() else { return EdgeTurn::Flat };
-        let Some(side) = na.cross(d).normalized() else { return EdgeTurn::Flat };
-        let step = (along.len() * 1e-4).max(1e-7);
-        let middle = edge.middle();
-        let into = match (a.contains(middle + side * step), a.contains(middle - side * step)) {
-            (true, false) => side,
-            (false, true) => -side,
-            _ => return EdgeTurn::Flat,
-        };
-        let lean = into.dot(nb);
-        if lean < -1e-9 {
-            EdgeTurn::Outside(na.dot(nb).clamp(-1.0, 1.0).acos())
-        } else if lean > 1e-9 {
-            EdgeTurn::Inside
-        } else {
-            EdgeTurn::Flat
+        match a.inward_from(edge) {
+            Some(into) => geom::edge_turn(into, a.normal(), b.normal()),
+            None => EdgeTurn::Flat,
         }
     }
 
@@ -547,11 +476,10 @@ impl UnfoldGraph {
     pub fn face_at(&self, p: Vec3) -> Option<usize> {
         let mut best: Option<(usize, f64)> = None;
         for (i, f) in self.faces.iter().enumerate() {
-            let off = (p - f.plane.origin).dot(f.normal());
+            let (off, on) = geom::off_plane(&f.plane, p);
             if off.abs() > self.near {
                 continue;
             }
-            let on = p - f.normal() * off;
             if !(f.contains(on) || f.boundary_distance(on) <= self.near) {
                 continue;
             }

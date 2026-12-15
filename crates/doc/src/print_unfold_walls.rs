@@ -29,7 +29,8 @@
 //! channel runs on through the walls met at both ends of its edge, which is where the filament
 //! goes in.
 
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+use cad_geom::print_unfold as geom;
+use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{self as kernel, Body};
 
@@ -37,7 +38,7 @@ use crate::print_joint::{
     CRUMB, DEFAULT_CHANNEL_TOLERANCE, DEFAULT_FILAMENT, DEFAULT_FILM, DEFAULT_JOINT_WALL, FOLD_JOINT_ANGLES, MIN_FINGER_WIDTH, PressFit, PrintFold,
     fold_core,
 };
-use crate::print_unfold::{EdgeKind, EdgeTurn, UnfoldEdge, UnfoldFace, UnfoldGraph, UnfoldLayout};
+use crate::print_unfold::{EdgeKind, EdgeTurn, UnfoldEdge, UnfoldGraph, UnfoldLayout};
 use crate::print_unfold_flat::FlatLayout;
 use crate::{DocError, Mat, Result, apply_point, mat_inverse};
 
@@ -186,19 +187,6 @@ fn block(plane: &Plane, x: (f64, f64), y: (f64, f64), z: (f64, f64)) -> Result<B
     Ok(kernel::extrude_planar_regions(plane, &[Region2 { outer, holes: Vec::new() }], z.0, z.1)?)
 }
 
-/// The unit direction in the plane of `face` from its edge `edge` into the face.
-fn into_face(face: &UnfoldFace, edge: &UnfoldEdge) -> Option<Vec3> {
-    let along = edge.ends.1 - edge.ends.0;
-    let side = face.normal().cross(along.normalized()?).normalized()?;
-    let step = (along.len() * 1e-4).max(1e-7);
-    let middle = edge.middle();
-    match (face.contains(middle + side * step), face.contains(middle - side * step)) {
-        (true, false) => Some(side),
-        (false, true) => Some(side * -1.0),
-        _ => None,
-    }
-}
-
 /// A wall after its cuts, in one piece: a crumb the cuts left loose is dropped.
 fn whole(wall: Body) -> Result<Body> {
     let lumps = wall.lumps()?;
@@ -246,9 +234,7 @@ impl UnfoldGraph {
             }
             seen.push(e);
             let Some(edge) = self.edges.get(e) else { continue };
-            let (Some(other), Some(d), Some(into)) =
-                (self.faces.get(edge.across(f)), (edge.ends.1 - edge.ends.0).normalized(), into_face(face, edge))
-            else {
+            let (Some(other), Some(d), Some(into)) = (self.faces.get(edge.across(f)), edge.direction(), face.inward_from(edge)) else {
                 continue;
             };
             let len = edge.ends.0.dist(edge.ends.1);
@@ -257,18 +243,14 @@ impl UnfoldGraph {
                 EdgeTurn::Outside(angle) if angle.to_degrees() < MITRE_UP_TO => {
                     // The plane halfway between the two faces: through the edge and the line
                     // that runs from it into the material at the same angle to both.
-                    let Some(inward) = ((n + other.normal()) * -1.0).normalized() else { continue };
-                    let (mut across, mut y) = (d.cross(inward), inward);
-                    if across.dot(into) > 0.0 {
-                        (across, y) = (across * -1.0, inward * -1.0);
-                    }
-                    let deep = t / (angle / 2.0).cos() + over;
-                    let span = if y.dot(inward) > 0.0 { (-over, deep) } else { (-deep, over) };
+                    let Some(geom::Mitre { across, up: y, inward, flipped }) = geom::mitre(d, n, other.normal(), into) else { continue };
+                    let deep = geom::mitre_depth(t, angle) + over;
+                    let span = if flipped { (-deep, over) } else { (-over, deep) };
                     let plane = Plane { origin: edge.ends.0 - across * (c / 2.0), x: d, y };
                     let mitre = |a: f64, b: f64| block(&plane, (a, b), span, (0.0, t + c + over));
                     let joint = joints.get(e).and_then(Option::as_ref);
                     let (fit, stops) = joint.map_or((Fit::Press, &[][..]), |j| (j.fit, j.stops.as_slice()));
-                    let (Some(&lo), Some(&hi), Some(into_other)) = (stops.first(), stops.last(), into_face(other, edge)) else {
+                    let (Some(&lo), Some(&hi), Some(into_other)) = (stops.first(), stops.last(), other.inward_from(edge)) else {
                         tools.push(mitre(0.0, len)?);
                         continue;
                     };
@@ -282,11 +264,11 @@ impl UnfoldGraph {
                     tools.push(mitre(if own(count - 1) { hi - half } else { hi + half - over }, len)?);
                     // The other face's plane: `into_other` in it, and which way is out of the body.
                     let flat = Plane { origin: edge.ends.0, x: d, y: into_other };
-                    let up = d.cross(into_other).dot(other.normal()) > 0.0;
+                    let up = geom::turns_out(d, into_other, other.normal());
                     if let Fit::Knuckle { d: core, r, nub: seat } = fit {
                         // A joint on a bend. This face's own plane, as the other's above.
                         let mine = Plane { origin: edge.ends.0, x: d, y: into };
-                        let out = d.cross(into).dot(n) > 0.0;
+                        let out = geom::turns_out(d, into, n);
                         let (m, far) = (w.film + c, r + c + 1.0);
                         // A filament's channel through the fingers, or a press fit's nubs where
                         // two fingers meet: on the first face's, the dimples in the other's.
@@ -298,7 +280,8 @@ impl UnfoldGraph {
                             let (ball, back) = (knob.ball(), knob.ball() - knob.height);
                             // From the edge into the first face, and down from its skin.
                             let (into_first, down) = if first { (into, n * -1.0) } else { (into_other, other.normal() * -1.0) };
-                            let origin = edge.ends.0 + into_first * -at.x + down * at.y;
+                            let skin = Plane { origin: edge.ends.0, x: into_first * -1.0, y: down };
+                            let origin = cad_geom::plane_geom::PlaneGeom::to_world(&skin, at);
                             let seat = Plane { origin, x: d, y: inward };
                             let (eps, wide) = (over.min(0.05), ball + over);
                             for k in 1..count {
@@ -373,7 +356,7 @@ impl UnfoldGraph {
                             tools.push(block(&flat, (a + half, b - half), (-t, 2.0 * t), z)?);
                         }
                     }
-                    let middle = inward * (t / 2.0 / (angle / 2.0).cos());
+                    let middle = inward * (geom::mitre_depth(t, angle) / 2.0);
                     if fit == Fit::Channel {
                         // A filament joint on a cut: the channel through the middle of the corner.
                         tools.push(channel(edge, d, middle, into)?);
@@ -411,7 +394,7 @@ impl UnfoldGraph {
                 EdgeTurn::Inside if bend => {
                     // Above the film, half the slit from the edge.
                     let plane = Plane { origin: edge.ends.0, x: d, y: into };
-                    let depth = if d.cross(into).dot(n) > 0.0 { (-(t + over), -w.film) } else { (w.film, t + over) };
+                    let depth = if geom::turns_out(d, into, n) { (-(t + over), -w.film) } else { (w.film, t + over) };
                     tools.push(block(&plane, (0.0, len), (-over, SLIT / 2.0), depth)?);
                 }
                 _ => {}
@@ -425,14 +408,15 @@ impl UnfoldGraph {
             }
             let ends_here = [edge.ends.0, edge.ends.1].iter().any(|p| face.loops.iter().flatten().any(|q| q.dist(*p) <= self.near));
             let (true, Some(a), Some(b), Some(d), EdgeTurn::Outside(angle)) =
-                (ends_here, self.faces.get(edge.faces.0), self.faces.get(edge.faces.1), (edge.ends.1 - edge.ends.0).normalized(), edge.turn)
+                (ends_here, self.faces.get(edge.faces.0), self.faces.get(edge.faces.1), edge.direction(), edge.turn)
             else {
                 continue;
             };
-            let (Some(inward), Some(side)) = (((a.normal() + b.normal()) * -1.0).normalized(), into_face(a, edge)) else { continue };
+            let Some(side) = a.inward_from(edge) else { continue };
+            let Some(geom::Mitre { inward, .. }) = geom::mitre(d, a.normal(), b.normal(), side) else { continue };
             let core = match joint.fit {
                 Fit::Knuckle { d, .. } => d,
-                _ => t / 2.0 / (angle / 2.0).cos(),
+                _ => geom::mitre_depth(t, angle) / 2.0,
             };
             tools.push(channel(edge, d, inward * core, side)?);
         }
@@ -486,7 +470,7 @@ impl UnfoldGraph {
             let bend = layout.kinds.get(e) == Some(&EdgeKind::Bend) && !splits.contains(&e);
             let len = edge.ends.0.dist(edge.ends.1);
             let room = len - 2.0 * keep;
-            let d = (edge.ends.1 - edge.ends.0).normalized();
+            let d = edge.direction();
             let kind = kinds.get(e).map_or("", String::as_str);
             if bend {
                 out.push(match kind {
@@ -510,7 +494,7 @@ impl UnfoldGraph {
             };
             // Just outside each of the two faces, along the cut.
             let sides: Vec<(usize, Vec3)> =
-                [edge.faces.0, edge.faces.1].into_iter().filter_map(|f| Some((f, into_face(self.faces.get(f)?, edge)? * -BESIDE))).collect();
+                [edge.faces.0, edge.faces.1].into_iter().filter_map(|f| Some((f, self.faces.get(f)?.inward_from(edge)? * -BESIDE))).collect();
             let count = (room / 0.5).ceil().max(1.0) as usize;
             let at = |i: usize| keep + room * i as f64 / count as f64;
             // The longest stretch with no wall beside it.
@@ -543,39 +527,27 @@ impl UnfoldGraph {
         for e in 0..out.len() {
             let (Some(Some(Joint { fit: Fit::Knuckle { r, .. }, stops })), Some(edge)) = (out.get(e), self.edges.get(e)) else { continue };
             let r = *r;
-            let (Some(&lo), Some(&hi), Some(d)) = (stops.first(), stops.last(), (edge.ends.1 - edge.ends.0).normalized()) else { continue };
-            let Some((u, v)) = self.faces.get(edge.faces.0).and_then(|face| Some((into_face(face, edge)?, face.normal()))) else { continue };
+            let (Some(&lo), Some(&hi), Some(d)) = (stops.first(), stops.last(), edge.direction()) else { continue };
+            let Some((u, v)) = self.faces.get(edge.faces.0).and_then(|face| Some((face.inward_from(edge)?, face.normal()))) else { continue };
             // Points of the cylinder the fingers lie in: round the edge, along their stretch.
-            let steps = (hi - lo).ceil().max(1.0) as usize;
-            let mut points = Vec::with_capacity((steps + 1) * 25);
-            for i in 0..=steps {
-                let on = edge.ends.0 + d * (lo + (hi - lo) * i as f64 / steps as f64);
-                points.push(on);
-                for k in 0..12 {
-                    let (sin, cos) = (f64::from(k) * std::f64::consts::PI / 6.0).sin_cos();
-                    let out_by = u * cos + v * sin;
-                    points.push(on + out_by * r);
-                    points.push(on + out_by * (r / 2.0));
-                }
-            }
+            let points = geom::sector_points(edge.ends.0, d, lo, hi, u, v, r);
             let slack = w.clearance + 0.3;
             let in_wall = self.faces.iter().enumerate().any(|(g, face)| {
                 let ends_here = [edge.ends.0, edge.ends.1].iter().any(|p| face.loops.iter().flatten().any(|q| q.dist(*p) <= self.near));
                 if g == edge.faces.0 || g == edge.faces.1 || ends_here {
                     return false;
                 }
-                let normal = face.normal();
                 points.iter().any(|p| {
-                    let depth = (face.plane.origin - *p).dot(normal);
-                    let foot = *p + normal * depth;
-                    depth > -slack && depth < w.wall + slack && (face.contains(foot) || face.boundary_distance(foot) < slack)
+                    // Behind the face's plane, within the wall.
+                    let (off, foot) = geom::off_plane(&face.plane, *p);
+                    off < slack && off > -(w.wall + slack) && (face.contains(foot) || face.boundary_distance(foot) < slack)
                 })
             });
             let in_fingers = kept.iter().any(|(other, reach, from, to)| {
-                let Some((o, along)) = self.edges.get(*other).and_then(|o| Some((o, (o.ends.1 - o.ends.0).normalized()?))) else { return false };
+                let Some((o, along)) = self.edges.get(*other).and_then(|o| Some((o, o.direction()?))) else { return false };
                 points.iter().any(|p| {
-                    let at = (*p - o.ends.0).dot(along);
-                    at > from - slack && at < to + slack && (*p - (o.ends.0 + along * at)).len() < reach + slack
+                    let (at, off) = geom::along_line(o.ends.0, along, *p);
+                    at > from - slack && at < to + slack && off < reach + slack
                 })
             });
             if in_wall || in_fingers {
@@ -674,16 +646,15 @@ impl UnfoldGraph {
                 let Some(m) = flat.moves.get(edge.faces.0) else { continue };
                 let (p, q) = (apply_point(m, edge.ends.0), apply_point(m, edge.ends.1));
                 let (p, q) = (Vec2::new(p.x, p.y), Vec2::new(q.x, q.y));
-                let Some(d) = (q - p).normalized() else { continue };
+                let Some((d, len)) = geom::flat_edge(p, q) else { continue };
                 let half = match edge.turn {
-                    EdgeTurn::Outside(angle) => w.film * (angle / 2.0).tan().min(10.0) + w.clearance + 0.05,
+                    EdgeTurn::Outside(angle) => w.film * cad_geom::det::tan(angle / 2.0).min(10.0) + w.clearance + 0.05,
                     EdgeTurn::Inside | EdgeTurn::Flat => SLIT / 2.0 + 0.05,
                 };
                 // Where a wall has its own finger of a joint on the bend, it ends the film and
                 // the clearance short of the bend: the film reaches under it there too.
                 let jointed = matches!(joints.get(e), Some(Some(Joint { fit: Fit::Knuckle { .. }, .. })));
                 let half = if jointed { half.max(w.film + w.clearance + 0.3) } else { half };
-                let len = (q - p).len();
                 let short = half.min(len / 4.0);
                 let strip = Plane { origin: Vec3::new(p.x, p.y, floor.origin.z), x: Vec3::new(d.x, d.y, 0.0), y: Vec3::new(-d.y, d.x, 0.0) };
                 pieces.push(block(&strip, (short, len - short), (-half, half), (0.0, w.film))?);

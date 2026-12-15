@@ -45,6 +45,7 @@ pub mod planar;
 pub mod plane_geom;
 pub mod plate_layout;
 pub mod plate_samples;
+pub mod print_unfold;
 pub mod profile;
 pub mod ray_frame;
 pub mod retained_triangle;
@@ -63,6 +64,8 @@ pub mod view_orientation;
 
 #[cfg(test)]
 mod plate_layout_tests;
+#[cfg(test)]
+mod print_unfold_tests;
 #[cfg(test)]
 mod unit_vec3_tests;
 
