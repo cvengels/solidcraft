@@ -23,7 +23,7 @@ fn the_first_step_opens_the_body_in_a_tab_of_its_own_and_leaves_its_design_alone
     assert_eq!((app.docs.count(), step(&app)), (1, Some(Pu::Base)));
     let design = app.session.doc.clone();
     // Step 1 is ready with one flat face, and its Next starts the unfolded print.
-    let p = solidcore_record::Vec3::new(50.0, 30.0, 0.0);
+    let p = cad_values::Vec3::new(50.0, 30.0, 0.0);
     let world = crate::open_meshing::session_world(&app.session);
     let index = solidcraft_engine::doc::appearance::face_index_at(world.body("Block").unwrap(), p).unwrap();
     let mut inputs = super::start(&app, COMMAND).unwrap().1;

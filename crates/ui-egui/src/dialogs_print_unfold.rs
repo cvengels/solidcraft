@@ -15,7 +15,9 @@ use solidcraft_engine::schema::print_unfold::PrintUnfoldState;
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::{EDGES, PLANAR_FACES, SelInput};
+use crate::tool_form::Field;
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
 
@@ -194,28 +196,31 @@ fn refs(v: &[String]) -> Vec<&str> {
     v.iter().map(String::as_str).collect()
 }
 
-fn note(ui: &mut egui::Ui, text: &str) {
-    let t = Tokens::get();
-    ui.add(egui::Label::new(egui::RichText::new(text).color(t.text_dim).size(t.font_body)).wrap());
+fn note(host: &mut impl ToolBody, id: &str, text: &str) {
+    render(host, [Field::hint(id, text)]);
 }
 
-fn warn(ui: &mut egui::Ui, text: &str) {
-    let t = Tokens::get();
-    ui.add(egui::Label::new(egui::RichText::new(text).color(t.warning).size(t.font_body)).wrap());
+fn warn(host: &mut impl ToolBody, id: &str, text: &str) {
+    render(host, [Field::warning(id, text)]);
 }
 
-fn count_row(ui: &mut egui::Ui, label: &str, value: String) {
-    crate::dialogs::form_row(ui, label, |ui| {
-        ui.label(value);
-    });
+fn count_row(host: &mut impl ToolBody, id: &str, label: &str, value: String) {
+    render(host, [Field::value(id, label, &value)]);
 }
 
-fn step_note(ui: &mut egui::Ui, step: &str) {
-    note(ui, &solidcraft_ui_text::format("ui.print_unfold_step", &[("step", step), ("of", STEPS)]));
+/// A button on a row of its own: whether it was clicked.
+fn button(host: &mut impl ToolBody, id: &str, label: &str, enabled: bool) -> bool {
+    let mut clicked = false;
+    render(host, [Field::action(id, label, enabled, &mut clicked)]);
+    clicked
+}
+
+fn step_note(host: &mut impl ToolBody, step: &str) {
+    note(host, "pu_step", &solidcraft_ui_text::format("ui.print_unfold_step", &[("step", step), ("of", STEPS)]));
 }
 
 /// The parts of the flat pattern, each with the rectangle round it and whether it fits the bed.
-fn part_rows(app: &SolveApp, ui: &mut egui::Ui) {
+fn part_rows(app: &SolveApp, host: &mut impl ToolBody) {
     let Some(s) = state(app) else { return };
     for (i, part) in s.parts.iter().enumerate() {
         let size = solidcraft_ui_text::format(
@@ -227,40 +232,39 @@ fn part_rows(app: &SolveApp, ui: &mut egui::Ui) {
             Some(false) => solidcraft_ui_text::tr("ui.print_unfold_fits_not"),
             None => "",
         };
-        count_row(ui, &solidcraft_ui_text::format("ui.print_unfold_part", &[("n", &(i + 1).to_string())]), format!("{size}  {fits}"));
+        let id = format!("pu_part_{i}");
+        count_row(host, &id, &solidcraft_ui_text::format("ui.print_unfold_part", &[("n", &(i + 1).to_string())]), format!("{size}  {fits}"));
     }
     if s.parts.iter().any(|p| p.fits == Some(false)) {
-        warn(ui, solidcraft_ui_text::tr("ui.print_unfold_no_fit"));
+        warn(host, "pu_no_fit", solidcraft_ui_text::tr("ui.print_unfold_no_fit"));
     }
     if s.parts.iter().any(|p| p.overlaps > 0) {
-        warn(ui, solidcraft_ui_text::tr("ui.print_unfold_overlap"));
+        warn(host, "pu_overlap", solidcraft_ui_text::tr("ui.print_unfold_overlap"));
     }
 }
 
 /// A button back to the bends and cuts, which the flat pattern is made from.
-fn edit_edges_row(app: &mut SolveApp, ui: &mut egui::Ui) {
-    crate::dialogs::form_row(ui, "", |ui| {
-        if crate::ui_kit::button(ui, solidcraft_ui_text::tr("cmd.print_unfold_edit"), crate::ui_kit::Button::Small).clicked() {
-            match app.run("print.unfold.edit", json!({})) {
-                Ok(_) => {
-                    SPLITTING.with(|c| c.set(None));
-                    JOINING.with(|c| c.set(None));
-                    REOPEN.with(|c| c.set(true));
-                }
-                Err(e) => app.set_status(e, true),
+fn edit_edges_row(app: &mut SolveApp, host: &mut impl ToolBody) {
+    if button(host, "pu_edit_edges", solidcraft_ui_text::tr("cmd.print_unfold_edit"), true) {
+        match app.run("print.unfold.edit", json!({})) {
+            Ok(_) => {
+                SPLITTING.with(|c| c.set(None));
+                JOINING.with(|c| c.set(None));
+                REOPEN.with(|c| c.set(true));
             }
+            Err(e) => app.set_status(e, true),
         }
-    });
+    }
 }
 
 /// The rows under the step's pick field. In steps 2 and 4 every edge clicked acts at once, and
 /// leaves the field again.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pu, inputs: &mut [SelInput]) -> bool {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pu, inputs: &mut [SelInput]) -> bool {
     let mut enter = false;
     match k {
         Pu::Base => {
-            step_note(ui, "1");
-            note(ui, solidcraft_ui_text::tr("ui.print_unfold_base_note"));
+            step_note(host, "1");
+            note(host, "pu_base_note", solidcraft_ui_text::tr("ui.print_unfold_base_note"));
         }
         Pu::Edges => {
             let picked: Vec<Sel> = inputs.first_mut().map(|i| std::mem::take(&mut i.items)).unwrap_or_default();
@@ -278,19 +282,19 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pu, inputs: &mut [Sel
                     Err(e) => app.set_status(e, true),
                 }
             }
-            step_note(ui, "2");
-            note(ui, solidcraft_ui_text::tr("ui.print_unfold_edges_note"));
+            step_note(host, "2");
+            note(host, "pu_edges_note", solidcraft_ui_text::tr("ui.print_unfold_edges_note"));
             if let Some(s) = state(app) {
                 let on = solidcraft_ui_text::format("ui.print_unfold_faces_on", &[("on", &s.attached.to_string()), ("all", &s.faces.to_string())]);
-                count_row(ui, solidcraft_ui_text::tr("ui.print_unfold_faces"), on);
-                count_row(ui, solidcraft_ui_text::tr("ui.print_unfold_bends"), s.bends.len().to_string());
-                count_row(ui, solidcraft_ui_text::tr("ui.print_unfold_cuts"), s.cuts.len().to_string());
+                count_row(host, "pu_faces", solidcraft_ui_text::tr("ui.print_unfold_faces"), on);
+                count_row(host, "pu_bends", solidcraft_ui_text::tr("ui.print_unfold_bends"), s.bends.len().to_string());
+                count_row(host, "pu_cuts", solidcraft_ui_text::tr("ui.print_unfold_cuts"), s.cuts.len().to_string());
                 if !s.complete {
-                    note(ui, solidcraft_ui_text::tr("ui.print_unfold_missing_note"));
-                    note(ui, solidcraft_ui_text::tr("ui.print_unfold_incomplete"));
+                    note(host, "pu_missing_note", solidcraft_ui_text::tr("ui.print_unfold_missing_note"));
+                    note(host, "pu_incomplete", solidcraft_ui_text::tr("ui.print_unfold_incomplete"));
                 }
                 // Step 2B: faces carved out into a part of their own.
-                note(ui, solidcraft_ui_text::tr("ui.print_unfold_carve_note"));
+                note(host, "pu_carve_note", solidcraft_ui_text::tr("ui.print_unfold_carve_note"));
                 let faces: Vec<Value> = inputs
                     .get(1)
                     .map(|i| {
@@ -300,13 +304,7 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pu, inputs: &mut [Sel
                             .collect()
                     })
                     .unwrap_or_default();
-                let mut carve = false;
-                crate::dialogs::form_row(ui, "", |ui| {
-                    ui.add_enabled_ui(!faces.is_empty(), |ui| {
-                        carve = crate::ui_kit::button(ui, solidcraft_ui_text::tr("ui.print_unfold_carve"), crate::ui_kit::Button::Small).clicked();
-                    });
-                });
-                if carve {
+                if button(host, "pu_carve", solidcraft_ui_text::tr("ui.print_unfold_carve"), !faces.is_empty()) {
                     match app.run("print.unfold.group", json!({"faces": faces})) {
                         Ok(_) => {
                             if let Some(i) = inputs.get_mut(1) {
@@ -318,13 +316,8 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pu, inputs: &mut [Sel
                     }
                 }
                 if s.groups > 0 {
-                    count_row(ui, solidcraft_ui_text::tr("ui.print_unfold_groups"), s.groups.to_string());
-                    let mut back = false;
-                    crate::dialogs::form_row(ui, "", |ui| {
-                        back =
-                            crate::ui_kit::button(ui, solidcraft_ui_text::tr("ui.print_unfold_ungroup_all"), crate::ui_kit::Button::Small).clicked();
-                    });
-                    if back {
+                    count_row(host, "pu_groups", solidcraft_ui_text::tr("ui.print_unfold_groups"), s.groups.to_string());
+                    if button(host, "pu_ungroup_all", solidcraft_ui_text::tr("ui.print_unfold_ungroup_all"), true) {
                         for p in &s.group_points {
                             if let Err(e) = app.run("print.unfold.ungroup", json!({"face": p})) {
                                 app.set_status(e, true);
@@ -335,51 +328,44 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pu, inputs: &mut [Sel
             }
         }
         Pu::Surface => {
-            note(ui, solidcraft_ui_text::tr("ui.print_unfold_surface_note"));
-            edit_edges_row(app, ui);
+            note(host, "pu_surface_note", solidcraft_ui_text::tr("ui.print_unfold_surface_note"));
+            edit_edges_row(app, host);
         }
         Pu::Flat { printer, width, depth, name } => {
-            step_note(ui, "3");
-            note(ui, solidcraft_ui_text::tr("ui.print_unfold_flat_note"));
+            step_note(host, "3");
+            note(host, "pu_flat_note", solidcraft_ui_text::tr("ui.print_unfold_flat_note"));
             let printers = beds(app);
             let built_in = solidcraft_engine::cmd::print_unfold::PRINTERS.len();
             let custom = solidcraft_ui_text::tr("ui.print_unfold_custom_bed").to_string();
             let mut names: Vec<&str> = printers.iter().map(|p| p.0.as_str()).collect();
             names.push(&custom);
-            crate::ui_kit::choice_row(ui, solidcraft_ui_text::tr("ui.print_unfold_printer"), "pu_printer", printer, &names);
+            render(host, [Field::choice("pu_printer", solidcraft_ui_text::tr("ui.print_unfold_printer"), printer, &names)]);
             let chosen = match printers.get(*printer) {
                 Some((bed, w, d)) => {
                     // A printer of one's own can be taken off the list again.
-                    if *printer >= built_in {
-                        let mut gone = false;
-                        crate::dialogs::form_row(ui, "", |ui| {
-                            gone = crate::ui_kit::button(ui, solidcraft_ui_text::tr("ui.print_unfold_bed_remove"), crate::ui_kit::Button::Small)
-                                .clicked();
-                        });
-                        if gone {
-                            let own = *printer - built_in;
-                            if own < app.preferences.print_beds.len() {
-                                app.preferences.print_beds.remove(own);
-                            }
-                            *printer = printers.len() - 1;
+                    if *printer >= built_in && button(host, "pu_bed_remove", solidcraft_ui_text::tr("ui.print_unfold_bed_remove"), true) {
+                        let own = *printer - built_in;
+                        if own < app.preferences.print_beds.len() {
+                            app.preferences.print_beds.remove(own);
                         }
+                        *printer = printers.len() - 1;
                     }
                     Some((bed.clone(), *w, *d))
                 }
                 None => {
-                    enter |= crate::ui_kit::expr_row(ui, solidcraft_ui_text::tr("ui.print_unfold_bed_width"), width);
-                    enter |= crate::ui_kit::expr_row(ui, solidcraft_ui_text::tr("ui.print_unfold_bed_depth"), depth);
-                    crate::ui_kit::expr_row(ui, solidcraft_ui_text::tr("ui.print_unfold_bed_name"), name);
+                    enter |= render(
+                        host,
+                        [
+                            Field::expr("pu_bed_width", solidcraft_ui_text::tr("ui.print_unfold_bed_width"), width, ""),
+                            Field::expr("pu_bed_depth", solidcraft_ui_text::tr("ui.print_unfold_bed_depth"), depth, ""),
+                        ],
+                    );
+                    render(host, [Field::text("pu_bed_name", solidcraft_ui_text::tr("ui.print_unfold_bed_name"), name, "")]);
                     let size = bed_mm(width).zip(bed_mm(depth));
                     let label: String = name.trim().chars().filter(|c| *c != '|' && !c.is_control()).take(60).collect();
                     let room = app.preferences.print_beds.len() < MAX_OWN_BEDS && !printers.iter().any(|p| p.0 == label);
-                    let mut save = false;
-                    crate::dialogs::form_row(ui, "", |ui| {
-                        ui.add_enabled_ui(size.is_some() && !label.is_empty() && room, |ui| {
-                            save =
-                                crate::ui_kit::button(ui, solidcraft_ui_text::tr("ui.print_unfold_bed_save"), crate::ui_kit::Button::Small).clicked();
-                        });
-                    });
+                    let save =
+                        button(host, "pu_bed_save", solidcraft_ui_text::tr("ui.print_unfold_bed_save"), size.is_some() && !label.is_empty() && room);
                     if let (true, Some((w, d))) = (save, size) {
                         app.preferences.print_beds.push(format!("{label}|{w}|{d}"));
                         *printer = printers.len();
@@ -397,13 +383,14 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pu, inputs: &mut [Sel
                     app.set_status(e, true);
                 }
                 count_row(
-                    ui,
+                    host,
+                    "pu_bed",
                     solidcraft_ui_text::tr("ui.print_unfold_bed"),
                     solidcraft_ui_text::format("ui.print_unfold_part_size", &[("long", &format!("{w:.0}")), ("short", &format!("{d:.0}"))]),
                 );
             }
-            part_rows(app, ui);
-            edit_edges_row(app, ui);
+            part_rows(app, host);
+            edit_edges_row(app, host);
         }
         Pu::Split => {
             let picked: Vec<Sel> = inputs.first_mut().map(|i| std::mem::take(&mut i.items)).unwrap_or_default();
@@ -417,16 +404,14 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pu, inputs: &mut [Sel
                     Err(e) => app.set_status(e, true),
                 }
             }
-            step_note(ui, "4");
-            note(ui, solidcraft_ui_text::tr("ui.print_unfold_split_note"));
-            part_rows(app, ui);
-            crate::dialogs::form_row(ui, "", |ui| {
-                if crate::ui_kit::button(ui, solidcraft_ui_text::tr("ui.print_unfold_to_bed"), crate::ui_kit::Button::Small).clicked() {
-                    SPLITTING.with(|c| c.set(None));
-                    REOPEN.with(|c| c.set(true));
-                }
-            });
-            edit_edges_row(app, ui);
+            step_note(host, "4");
+            note(host, "pu_split_note", solidcraft_ui_text::tr("ui.print_unfold_split_note"));
+            part_rows(app, host);
+            if button(host, "pu_to_bed", solidcraft_ui_text::tr("ui.print_unfold_to_bed"), true) {
+                SPLITTING.with(|c| c.set(None));
+                REOPEN.with(|c| c.set(true));
+            }
+            edit_edges_row(app, host);
         }
         Pu::Joints { wall, bends, cuts, assign } => {
             let own = OWN_KINDS.get(*assign).map_or("default", |k| k.0);
@@ -437,24 +422,30 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pu, inputs: &mut [Sel
                     app.set_status(e, true);
                 }
             }
-            step_note(ui, "5");
-            note(ui, solidcraft_ui_text::tr("ui.print_unfold_joints_note"));
+            step_note(host, "5");
+            note(host, "pu_joints_note", solidcraft_ui_text::tr("ui.print_unfold_joints_note"));
             if let Some(s) = state(app)
                 && s.min_wall > 0.0
             {
                 let text = solidcraft_ui_text::format("ui.print_unfold_min_wall", &[("wall", &format!("{:.1}", s.min_wall))]);
                 if bed_mm_any(wall).is_some_and(|w| w + 1e-9 < s.min_wall) {
-                    warn(ui, &text);
+                    warn(host, "pu_min_wall", &text);
                 } else {
-                    note(ui, &text);
+                    note(host, "pu_min_wall", &text);
                 }
             }
-            enter |= crate::ui_kit::expr_row(ui, solidcraft_ui_text::tr("ui.print_unfold_wall"), wall);
+            enter |= render(host, [Field::expr("pu_wall", solidcraft_ui_text::tr("ui.print_unfold_wall"), wall, "")]);
             let names = |kinds: &[(&str, &str)]| -> Vec<String> { kinds.iter().map(|k| solidcraft_ui_text::tr(k.1).to_string()).collect() };
             let (bend_names, cut_names, own_names) = (names(&BEND_KINDS), names(&CUT_KINDS), names(&OWN_KINDS));
-            crate::ui_kit::choice_row(ui, solidcraft_ui_text::tr("ui.print_unfold_bends"), "pu_bend_kind", bends, &refs(&bend_names));
-            crate::ui_kit::choice_row(ui, solidcraft_ui_text::tr("ui.print_unfold_cuts"), "pu_cut_kind", cuts, &refs(&cut_names));
-            crate::ui_kit::choice_row(ui, solidcraft_ui_text::tr("ui.print_unfold_own_kind"), "pu_own_kind", assign, &refs(&own_names));
+            let (bend_names, cut_names, own_names) = (refs(&bend_names), refs(&cut_names), refs(&own_names));
+            render(
+                host,
+                [
+                    Field::choice("pu_bend_kind", solidcraft_ui_text::tr("ui.print_unfold_bends"), bends, &bend_names),
+                    Field::choice("pu_cut_kind", solidcraft_ui_text::tr("ui.print_unfold_cuts"), cuts, &cut_names),
+                    Field::choice("pu_own_kind", solidcraft_ui_text::tr("ui.print_unfold_own_kind"), assign, &own_names),
+                ],
+            );
             // What the rows say goes to the design at once.
             if let Some(s) = state(app) {
                 let (b, c) = (BEND_KINDS.get(*bends).map_or("film", |k| k.0), CUT_KINDS.get(*cuts).map_or("mitre", |k| k.0));
@@ -466,19 +457,17 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Pu, inputs: &mut [Sel
                     app.set_status(e, true);
                 }
                 let own: std::collections::BTreeSet<usize> = s.flat_bends.iter().chain(&s.flat_cuts).filter(|e| e.own).map(|e| e.edge).collect();
-                count_row(ui, solidcraft_ui_text::tr("ui.print_unfold_own_count"), own.len().to_string());
+                count_row(host, "pu_own_count", solidcraft_ui_text::tr("ui.print_unfold_own_count"), own.len().to_string());
             }
-            crate::dialogs::form_row(ui, "", |ui| {
-                if crate::ui_kit::button(ui, solidcraft_ui_text::tr("ui.print_unfold_to_split"), crate::ui_kit::Button::Small).clicked() {
-                    JOINING.with(|c| c.set(None));
-                    SPLITTING.with(|c| c.set(Some(app.session.uid)));
-                    REOPEN.with(|c| c.set(true));
-                }
-            });
+            if button(host, "pu_to_split", solidcraft_ui_text::tr("ui.print_unfold_to_split"), true) {
+                JOINING.with(|c| c.set(None));
+                SPLITTING.with(|c| c.set(Some(app.session.uid)));
+                REOPEN.with(|c| c.set(true));
+            }
         }
         Pu::Done => {
-            step_note(ui, "6");
-            note(ui, solidcraft_ui_text::tr("ui.print_unfold_done_note"));
+            step_note(host, "6");
+            note(host, "pu_done_note", solidcraft_ui_text::tr("ui.print_unfold_done_note"));
         }
     }
     enter
@@ -552,7 +541,7 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let Some(state) = state(app) else { return };
     let t = Tokens::get();
     let clip = painter.clip_rect();
-    let point = |p: &[f64; 3]| proj.to_screen(solidcore_record::Vec3::new(p[0], p[1], p[2])).filter(|p| p.is_finite());
+    let point = |p: &[f64; 3]| proj.to_screen(cad_values::Vec3::new(p[0], p[1], p[2])).filter(|p| p.is_finite());
     if state.step == "flat" {
         for part in &state.parts {
             let colour = match part.fits {
@@ -726,21 +715,8 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
         CHANGED.with(|c| c.set(None));
         return;
     }
-    let (closed, action) = crate::ui_kit::Confirm::new(
-        egui::Id::unique("sc_print_unfold_changed"),
-        "status_warning",
-        solidcraft_ui_text::tr("ui.print_unfold_changed_title"),
-    )
-    .tone(crate::ui_kit::Tone::Warning)
-    .actions(solidcraft_ui_text::tr("ui.print_unfold_discard"), solidcraft_ui_text::tr("ui.print_unfold_undo_change"), None)
-    .show(ctx, true, |ui| {
-        crate::ui_kit::text(ui, solidcraft_ui_text::tr("ui.print_unfold_changed"), crate::ui_kit::Text::Report("print_unfold_changed", false));
-    });
-    match action {
-        crate::ui_kit::Action::Ok => answer_changed(app, Changed::Discard),
-        crate::ui_kit::Action::Cancel => answer_changed(app, Changed::Undo),
-        _ if closed => answer_changed(app, Changed::Undo),
-        _ => {}
+    if let Some(answer) = crate::print_unfold_prompt::ask(ctx) {
+        answer_changed(app, answer);
     }
 }
 

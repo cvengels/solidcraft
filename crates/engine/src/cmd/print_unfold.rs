@@ -7,8 +7,8 @@
 //! closes the step once every face hangs on the pattern and makes the surface model (every face
 //! a flat sheet of its own, the solid hidden), and `print.unfold.edit` goes back to the edges.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::print_unfold::{
     BendChange, EdgeKind, EdgeTurn, PrintUnfold, PrintUnfoldSource, PrintUnfoldStamp, PrintUnfoldStep, UnfoldGraph, UnfoldLayout,
 };
@@ -137,8 +137,14 @@ pub fn unfold_design(s: &Session, name: &str, face: Vec3) -> Result<Session> {
     let mut doc = Document::new(&format!("{name} unfolded"));
     doc.units = s.doc.units.clone();
     let mut fresh = Session::new(doc);
-    let kind =
-        FeatureKind::Import { file: format!("{name} ({})", s.doc.name), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None };
+    let kind = FeatureKind::Import {
+        file: format!("{name} ({})", s.doc.name),
+        step: step.into(),
+        components: Vec::new(),
+        skip: Vec::new(),
+        records: None,
+        body_index: None,
+    };
     let id = fresh.doc_mut().add_feature(kind, None)?;
     if let Some(f) = fresh.doc_mut().feature_mut(id) {
         f.body_names = vec![name.to_string()];
@@ -579,6 +585,7 @@ fn make(s: &mut Session, _: &Value) -> Result<Value> {
         components: Vec::new(),
         skip: Vec::new(),
         records: None,
+        body_index: None,
     };
     let id = scratch.doc_mut().add_feature(kind, None)?;
     if let Some(f) = scratch.doc_mut().feature_mut(id) {
@@ -651,8 +658,14 @@ fn remake(s: &mut Session, cmd: &str, step: PrintUnfoldStep, splits: Vec<Vec3>) 
     if let Some(old) = unfold.surface {
         scratch.doc_mut().delete_feature(old)?;
     }
-    let kind =
-        FeatureKind::Import { file: format!("{} faces", unfold.body), step: text.into(), components: Vec::new(), skip: Vec::new(), records: None };
+    let kind = FeatureKind::Import {
+        file: format!("{} faces", unfold.body),
+        step: text.into(),
+        components: Vec::new(),
+        skip: Vec::new(),
+        records: None,
+        body_index: None,
+    };
     let id = scratch.doc_mut().add_feature(kind, None)?;
     if let Some(f) = scratch.doc_mut().feature_mut(id) {
         f.body_names = (1..=patches.len()).map(|i| format!("{} Face {i}", unfold.body)).collect();
@@ -885,8 +898,14 @@ fn surface(s: &mut Session, _: &Value) -> Result<Value> {
     let refs: Vec<&solidcraft_kernel::Body> = patches.iter().collect();
     let step = solidcraft_kernel::step_export(&refs, "SolidCraft unfold for printing")?;
     let mut scratch = s.scratch();
-    let kind =
-        FeatureKind::Import { file: format!("{} faces", unfold.body), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None };
+    let kind = FeatureKind::Import {
+        file: format!("{} faces", unfold.body),
+        step: step.into(),
+        components: Vec::new(),
+        skip: Vec::new(),
+        records: None,
+        body_index: None,
+    };
     let id = scratch.doc_mut().add_feature(kind, None)?;
     let taken: Vec<String> = scratch.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     let names: Vec<String> = (1..=patches.len())

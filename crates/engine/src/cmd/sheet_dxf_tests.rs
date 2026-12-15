@@ -2,11 +2,13 @@
 //! a laser-cutting shop can use it as it is: layers by role, bend notes, letters cut or etched,
 //! one file per sheet body.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
-use serde_json::{Value, json};
-use solidcore_record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_io::{DxfEntityWeight, DxfShape, DxfTextRecordKind};
 
 use crate::Session;
@@ -166,7 +168,7 @@ fn encoded_text(e: &Entity) -> String {
 }
 
 /// All loops of the flat pattern (outlines, cut-outs, islands).
-fn loops(s: &Session) -> Vec<solidcore_record::Loop2> {
+fn loops(s: &Session) -> Vec<cad_values::Loop2> {
     let regions = s.model.state().surface_sheets[0].shown().regions;
     regions.iter().flat_map(|r| std::iter::once(r.outer.clone()).chain(r.holes.clone())).collect()
 }
@@ -174,9 +176,9 @@ fn loops(s: &Session) -> Vec<solidcore_record::Loop2> {
 /// The cuts a sheet's flat makes along split edges' junctions (`SurfaceSheet::slits`), as the flat
 /// shows them: each as a loop out along the cut and back, as the flat model spliced them into its
 /// outline.
-fn junction_cuts(s: &Session) -> Vec<solidcore_record::Region2> {
+fn junction_cuts(s: &Session) -> Vec<cad_values::Region2> {
     let slits = s.model.state().surface_sheets.first().map(|sk| sk.shown().slits).unwrap_or_default();
-    slits.iter().map(|&[a, b]| solidcore_record::Region2 { outer: solidcore_record::Loop2::polygon(&[a, b]), holes: Vec::new() }).collect()
+    slits.iter().map(|&[a, b]| cad_values::Region2 { outer: cad_values::Loop2::polygon(&[a, b]), holes: Vec::new() }).collect()
 }
 
 /// The profiles of the DXF read into a new sketch: their areas, largest first.
@@ -317,7 +319,7 @@ fn arcs_option_writes_only_lines_and_tangent_arcs_within_a_thousandth() {
     // Distance to the ellipse ((x − 40)/15)² + ((y − 30)/8)² = 1, to first order |f| / |∇f|.
     let off = |p: Vec2| {
         let (x, y) = (p.x - 40.0, p.y - 30.0);
-        let f = (x / 15.0).powi(2) + (y / 8.0).powi(2) - 1.0;
+        let f = (x / 15.0).det_powi(2) + (y / 8.0).det_powi(2) - 1.0;
         f.abs() / Vec2::new(2.0 * x / 225.0, 2.0 * y / 64.0).len()
     };
     // (The joint of a biarc's two arcs lies within the tolerance of the curve, not on it.)
@@ -403,7 +405,7 @@ fn the_flat_pattern_is_on_layers_by_role_and_inner_contours_come_first() {
     // OUTLINE: the tray's outer contour alone, one entity for each of its segments (lines and arcs).
     let regions = s.model.state().surface_sheets[0].shown().regions;
     let plate =
-        regions.iter().max_by(|a, b| a.area().total_cmp(&b.area())).map(|r| r.outer.clone()).unwrap_or(solidcore_record::Loop2 { segs: Vec::new() });
+        regions.iter().max_by(|a, b| a.area().total_cmp(&b.area())).map(|r| r.outer.clone()).unwrap_or(cad_values::Loop2 { segs: Vec::new() });
     assert_eq!(
         on("OUTLINE").len(),
         solidcraft_io::path_shapes(solidcraft_io::DxfPath::Closed(&plate), solidcraft_io::DxfPathStyle::Exact).unwrap().len(),
@@ -818,7 +820,11 @@ fn bad_export_options_are_refused_not_ignored() {
 fn the_file_of_a_body_is_named_after_it_and_no_two_share_a_name() {
     // (Windows writes the separator it adds as `\`.)
     let names = |path: &str, bodies: &[&str]| -> Vec<String> {
-        super::body_paths(path, &bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>()).into_iter().map(|p| p.replace('\\', "/")).collect()
+        super::body_paths(path, &bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.replace('\\', "/"))
+            .collect()
     };
     assert_eq!(names("out/panel.dxf", &["Lid", "Side Wall"]), ["out/panel-Lid.dxf", "out/panel-Side Wall.dxf"]);
     // The extension is the path's, and .dxf when it has none.
@@ -828,6 +834,68 @@ fn the_file_of_a_body_is_named_after_it_and_no_two_share_a_name() {
     assert_eq!(names("p.dxf", &["a/b:c", "  ", "wall."]), ["p-a_b_c.dxf", "p-body.dxf", "p-wall.dxf"]);
     // Two bodies that would share a file (in any case) get a number.
     assert_eq!(names("p.dxf", &["Lid", "lid", "LID", "Lid_2"]), ["p-Lid.dxf", "p-lid_2.dxf", "p-LID_3.dxf", "p-Lid_2_2.dxf"]);
+}
+
+/// Two bodies whose names are one name on a disk that ignores case and Unicode form (macOS,
+/// Windows) must not be given one file: the second export would replace the first. A body name
+/// longer than a file name may be is cut, not left to fail the write after earlier bodies' files
+/// were made.
+#[test]
+fn per_body_file_names_are_distinct_on_a_disk_that_folds_unicode_and_fit_a_file_name() {
+    let names = |bodies: &[&str]| -> Vec<String> {
+        super::body_paths("p.dxf", &bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+            .collect()
+    };
+    // `É` as one character, then as `E` with a combining accent: one file name on macOS.
+    let files = names(&["\u{c9}tag\u{e8}re", "E\u{301}tage\u{300}re", "\u{e9}TAG\u{c8}RE"]);
+    let keys: std::collections::HashSet<String> = files.iter().map(|f| solidcraft_io::vfs::name_key(f)).collect();
+    assert_eq!(keys.len(), 3, "{files:?}");
+    assert_eq!(files[0], "p-\u{c9}tag\u{e8}re.dxf", "the first keeps its name");
+    // A 300-byte body name gives a file name a disk accepts, and two such names stay apart.
+    let long = "b".repeat(300);
+    let files = names(&[&long, &long.to_uppercase()]);
+    assert!(files.iter().all(|f| f.len() <= 255), "{:?}", files.iter().map(String::len).collect::<Vec<_>>());
+    assert_ne!(files[0].to_lowercase(), files[1].to_lowercase());
+    let wide = "\u{5757}".repeat(100);
+    assert!(names(&[&wide])[0].len() <= 255);
+    // A name whose whole file name fits is kept, however long the body's part is.
+    let fits = "b".repeat(249);
+    assert_eq!(names(&[&fits]), [format!("p-{fits}.dxf")]);
+    // The path's own name and the number count too: a 200-byte stem leaves 50 bytes.
+    let of = |stem: usize, bodies: &[&str]| {
+        super::body_paths(&format!("{}.dxf", "s".repeat(stem)), &bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>())
+    };
+    let body = "b".repeat(101);
+    let files = of(200, &["A", &body, &body]).unwrap_or_default();
+    assert_eq!(files.iter().map(String::len).collect::<Vec<_>>(), [206, 255, 255], "{files:?}");
+    assert_ne!(files[1], files[2]);
+    // A path name with no room left for a body's name is refused.
+    assert!(of(249, &["A"]).is_some());
+    assert!(of(250, &["A"]).is_none());
+    assert!(of(249, &["A", "a"]).is_none(), "no room for `_2`");
+}
+
+/// The refusal comes before the first file is written.
+#[test]
+fn a_path_too_long_for_the_bodies_names_writes_no_file() {
+    let mut s = lid_and_wall();
+    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-dxf-long-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_default();
+    // 250 bytes of stem and `-.dxf` leave no byte for a body's name.
+    let path = dir.join(format!("{}.dxf", "s".repeat(250))).to_string_lossy().to_string();
+    let refused = s.execute("sheet.export_dxf", &json!({"per_body": true, "path": path})).map(|_| ()).map_err(|e| e.to_string());
+    assert!(refused.as_ref().is_err_and(|e| e.contains("too long")), "{refused:?}");
+    assert_eq!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(99), 0);
+    // With room for part of each name, every file is written, not the first one only.
+    let path = dir.join(format!("{}.dxf", "s".repeat(245))).to_string_lossy().to_string();
+    let r = s.execute("sheet.export_dxf", &json!({"per_body": true, "path": path})).map_err(|e| e.to_string());
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0), 2);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #4314: a cutter that cuts every line gets a file without the bend lines, or with everything
@@ -1077,7 +1145,7 @@ fn segments_on_opposite_sides_cut_the_blank_at_the_junction() {
     let mut s = plate_in(sheet_of_2mm(), &[]);
     run(&mut s, "sheet.flange", flange([false, true], ["20 mm", "20 mm"]));
     let (from, to) = (Vec2::new(50.0, 3.0), Vec2::new(50.0, 3.0 - (PI + 17.0)));
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let outline_of = |s: &mut Session| -> Vec<(Vec2, Vec2)> {
@@ -1154,7 +1222,7 @@ fn a_notch_through_a_junctions_far_edge_still_parts_the_blank() {
     // The bend line, and where the material left ends outward of it: the notch's edge.
     let bend = Vec2::new(50.0, 3.0);
     let left = Vec2::new(50.0, -10.0);
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1207,7 +1275,7 @@ fn a_round_notch_over_a_junctions_far_edge_ends_the_cut_on_the_arc() {
     run(&mut s, "solid.extrude", json!({"sketch":"Notch","through_all":true,"operation":"cut","direction":"symmetric"}));
     let bend = Vec2::new(50.0, 3.0);
     let on_arc = Vec2::new(50.0, far + 5.0);
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1281,7 +1349,7 @@ fn every_surviving_bridge_of_a_junction_is_cut() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch":"Notch","through_all":true,"operation":"cut","direction":"symmetric"}));
     let bridges = [(Vec2::new(50.0, 3.0), Vec2::new(50.0, -8.0)), (Vec2::new(50.0, -10.0), Vec2::new(50.0, -15.0))];
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1342,7 +1410,7 @@ fn a_junction_cut_stops_at_its_own_tip_on_a_c_shaped_blank() {
     run(&mut s, "solid.extrude", json!({"sketch":"Notch","through_all":true,"operation":"cut","direction":"symmetric"}));
     let bend = Vec2::new(50.0, 3.0);
     let left = Vec2::new(50.0, -10.0);
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1352,7 +1420,7 @@ fn a_junction_cut_stops_at_its_own_tip_on_a_c_shaped_blank() {
         regions.iter().map(|r| r.outer.segs.len()).collect::<Vec<_>>()
     );
     // Nothing slits the foot: no cut crosses y −30…−40 at x = 50.
-    let foot_cut = |lp: &solidcore_record::Loop2| {
+    let foot_cut = |lp: &cad_values::Loop2| {
         lp.segs.iter().any(|s| match *s {
             Seg2::Line { a, b } => (a.x - 50.0).abs() < 1e-6 && (b.x - 50.0).abs() < 1e-6 && a.y > -30.5 && a.y < -29.5 && b.y > -40.5 && b.y < -39.5,
             _ => false,
@@ -1414,11 +1482,11 @@ fn opposite_side_stretches_of_different_angles_cut_from_the_inner_bend_line() {
     // nearer far edge; starting at the farther-out bend line, y = 1.242640687, left the strip
     // y 1.242640687…3 joined.
     let inner = Vec2::new(50.0, 3.0);
-    let farther_out = Vec2::new(50.0, 3.0 * (PI / 8.0).tan());
+    let farther_out = Vec2::new(50.0, 3.0 * (PI / 8.0).det_tan());
     let nearer_far = Vec2::new(50.0, 3.0 - (PI + 17.0));
     let offset = inner.y - farther_out.y;
     assert!(offset > 1.0, "the test's bend lines are only {offset} mm apart, too close to show the strip: {farther_out:?}");
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1458,10 +1526,13 @@ fn opposite_side_stretches_of_different_angles_cut_from_the_inner_bend_line() {
 // Outputs first recorded from upstream main at c0fb2cbce93b1e040bcbc73a917e5b5c262889e4, then
 // re-recorded on #9245 (the flat derived from the part's surfaces), on x86_64 Windows with main's
 // #16617 and #16825 merged in. The exact-curve outputs are byte for byte those of #9245 before the
-// merge, so the shared converter and the owned layer file keep its output; the arc-fitted ones
-// follow the platform's math library (see UBUNTU_MATH_OUTPUTS). Fixtures and semantic assertions
-// are unchanged. Re-recorded again for main's DXF number rule (#5321): lengths on a 1e-9 grid,
-// other values at twelve decimals; 45 files changed, the JSON, text and Unicode cases did not.
+// merge, so the shared converter and the owned layer file keep its output. Fixtures and semantic
+// assertions are unchanged. Re-recorded again for main's DXF number rule (#5321): lengths on a
+// 1e-9 grid, other values at twelve decimals; 45 files changed, the JSON, text and Unicode cases
+// did not. The 14 arc-fitted outputs followed the platform's math library (Windows' here, a second
+// table held Ubuntu glibc 2.39's) until det's transcendental functions gave the same bits on every
+// platform (#13866, #28481): they are re-recorded from that run, one set for every platform, and
+// the per-platform table is gone. The other 40 are unchanged.
 // These byte pins are fixed expectations, never regenerated by the test.
 #[cfg(not(target_arch = "wasm32"))]
 mod byte_regressions {
@@ -1470,37 +1541,38 @@ mod byte_regressions {
 
     type ExpectedOutput = (&'static str, usize, &'static str);
 
-    const EXPECTED_OUTPUTS: [ExpectedOutput; 53] = [
+    const EXPECTED_OUTPUTS: [ExpectedOutput; 54] = [
         ("circle-cutout-shapes.json", 48, "c634654c54b427c376b74eb30facd6c6d4cfa41ad4ae5dd51d3b31afc76ed458"),
         ("circle-two-halves-exact.dxf", 5964, "40a43a719bac03a9cbbbdc2db260ee17b182364704285b7a397e4428e3bd59df"),
         ("circle-two-halves-arcs.dxf", 5964, "40a43a719bac03a9cbbbdc2db260ee17b182364704285b7a397e4428e3bd59df"),
         ("round-ended-slot-exact.dxf", 6339, "5401b80f7510c84bc693d7652a13c422d75495d3411c79afafe34fb911b0d794"),
         ("round-ended-slot-arcs.dxf", 6339, "5401b80f7510c84bc693d7652a13c422d75495d3411c79afafe34fb911b0d794"),
         ("ellipse-exact.dxf", 6052, "067f2525d46c82b8780ea2adcaa5aaea81ea8b818c71bc59e1653e943161715d"),
-        ("ellipse-arcs.dxf", 16674, "840afe486860bf12e3fe922e77e61886433b18064ccb53fffbab9bba48e9d7f7"),
+        ("ellipse-arcs.dxf", 16674, "1c3509927d2e27a62bc46aafed34223b30a6a0dbf988e53675124f8d1419bfc0"),
         ("cubic-spline-exact.dxf", 6929, "23cb6844af9f0e3f3291ed81b73ef723f81655bfdbaf414ea1046156f583bd9e"),
-        ("cubic-spline-arcs.dxf", 13552, "5811b66a77a1bfd421ed71db738baed456d13839838a084d6450a52b966d4ecf"),
+        ("cubic-spline-arcs.dxf", 13550, "a354c3995dca3ae22b6592b7b3b73cd5585464d64de5c802ccdb301cadceb296"),
+        ("cubic-spline-certified-arcs.dxf", 13550, "a354c3995dca3ae22b6592b7b3b73cd5585464d64de5c802ccdb301cadceb296"),
         ("degree-nine-exact.dxf", 6803, "70a55a086e2a7d4feb198174155cbd889cb6aad693a1a0b4af7cd2fba28c5f7a"),
-        ("degree-nine-arcs.dxf", 14320, "f2c93d198e789b6c21120dc02ff332510ff1e03884cedd44352a7489b4871296"),
+        ("degree-nine-arcs.dxf", 14320, "24a0f26a8b9470b610a03fa2b4e4b39f33a0adfc497fbc98c1b16852a41b492c"),
         ("text-outlines-exact.dxf", 13638, "41723dc58a73570726bdbcb260f45f9937d47cc6b1ab6023421755b8d298952a"),
-        ("text-outlines-arcs.dxf", 25311, "505175f5297a6d43a5def8f5399647a419262362538b5631779c04d135d62105"),
-        ("tray-default.dxf", 25299, "f85c3373d0930e8097c4123be4a9d767b9b4ba1d672c3d591849727474327fa1"),
-        ("tray-exact-cut-bends-true-roles.dxf", 26208, "68d383ada43f98c31a92847f3f9b3b32b83a31b0585d02029d112d95aa54163c"),
-        ("tray-exact-cut-bends-true-single.dxf", 25027, "9acb9220246b5caf35cc7b9d0b2e23b3ff6837961884748a6efa2a3fe412232a"),
-        ("tray-exact-cut-bends-false-roles.dxf", 25690, "5ca0ca25c2bf31bdd9b7df22f7ba7f407e8064ae41e9ad3e33b79aa6bb6b10bf"),
-        ("tray-exact-cut-bends-false-single.dxf", 24535, "6aab380c007bfae85d9da2d05c3a001cfe63adda17df5827f127835e20cc4664"),
-        ("tray-exact-etch-bends-true-roles.dxf", 26208, "cb5b159282810c31d2c2dc458e2b070011af73ff14f7184afa1e55db9fcff785"),
-        ("tray-exact-etch-bends-true-single.dxf", 25027, "9acb9220246b5caf35cc7b9d0b2e23b3ff6837961884748a6efa2a3fe412232a"),
-        ("tray-exact-etch-bends-false-roles.dxf", 25690, "e28f584e54d8d758caa58961eea5a915d3026b7f0265b1073d6809cedcf5b120"),
-        ("tray-exact-etch-bends-false-single.dxf", 24535, "6aab380c007bfae85d9da2d05c3a001cfe63adda17df5827f127835e20cc4664"),
-        ("tray-arcs-cut-bends-true-roles.dxf", 42626, "82c3eb0931a213b0e76d86bf7c5e5d1b36f1641f6b11e5ab045c3bf4d6892bad"),
-        ("tray-arcs-cut-bends-true-single.dxf", 41076, "248b29fe4f5fde255fe746609289f617ec9b53ff9cfd489a3b2e217be3d79e70"),
-        ("tray-arcs-cut-bends-false-roles.dxf", 42104, "fb036b96f843dad73bfbf31ed7e29555ce7ac53e953b4f856b9fcaf35a432d9b"),
-        ("tray-arcs-cut-bends-false-single.dxf", 40580, "5bfb406e95429d82b69fcd445340b6d8cf58d241d6571fb9c3df3c9bccdebd5b"),
-        ("tray-arcs-etch-bends-true-roles.dxf", 42626, "a5264746d1b89fd12c439f84545aa58e9b3e64c0876ea4ca45f2cd37d3aa2b6f"),
-        ("tray-arcs-etch-bends-true-single.dxf", 41076, "248b29fe4f5fde255fe746609289f617ec9b53ff9cfd489a3b2e217be3d79e70"),
-        ("tray-arcs-etch-bends-false-roles.dxf", 42104, "593cd9d43b801c2b99d01bc00498af5481424c3c7809bd9d542a9e04eebc16f0"),
-        ("tray-arcs-etch-bends-false-single.dxf", 40580, "5bfb406e95429d82b69fcd445340b6d8cf58d241d6571fb9c3df3c9bccdebd5b"),
+        ("text-outlines-arcs.dxf", 25311, "d07fca0255ac5edfba8231e334324e088359d2c791a456c3867db913d636781b"),
+        ("tray-default.dxf", 25299, "20ffc66c741bd7a20a6109ffeaa316e64c0752e4aa1d66fee42897d9173acf67"),
+        ("tray-exact-cut-bends-true-roles.dxf", 26208, "21e69f838d19ff08f96a9cb79ccc351a8b2ed52a81c7062bc6b4bdcf5d5a0250"),
+        ("tray-exact-cut-bends-true-single.dxf", 25027, "88baef3b702457b8829da93cea52a09dcebcf286faf48dcc19498579beb2ca9b"),
+        ("tray-exact-cut-bends-false-roles.dxf", 25690, "62fd581d1627cc5e299d0cdacde5e249b87aefc5f3d0b54e513af41003f45807"),
+        ("tray-exact-cut-bends-false-single.dxf", 24535, "8ea0502d6366eee9513c4f9ff700069e911b1c2bc90cdccde0c1c3101a058275"),
+        ("tray-exact-etch-bends-true-roles.dxf", 26208, "4c96679f61e1b803bcd1c2a6b807474dfe623bac3337a11b36aee1e7e92ef393"),
+        ("tray-exact-etch-bends-true-single.dxf", 25027, "88baef3b702457b8829da93cea52a09dcebcf286faf48dcc19498579beb2ca9b"),
+        ("tray-exact-etch-bends-false-roles.dxf", 25690, "c213b81f8cc746e4bc7deb50c7aba4e631de03d9ea2b8d5541ad4d2963f6e192"),
+        ("tray-exact-etch-bends-false-single.dxf", 24535, "8ea0502d6366eee9513c4f9ff700069e911b1c2bc90cdccde0c1c3101a058275"),
+        ("tray-arcs-cut-bends-true-roles.dxf", 42626, "bb84bba36c9ec7317c8a0cc40ca69a35206cb35768090c3f08ac974aab997aec"),
+        ("tray-arcs-cut-bends-true-single.dxf", 41076, "e75c7d46d3acdf457e8ed5348b06b3c1559df5654438ce21b4747a31502e494b"),
+        ("tray-arcs-cut-bends-false-roles.dxf", 42104, "232a2491cca6e383e0d847628a345dc450047851c4ab14e89e100356b33f2a11"),
+        ("tray-arcs-cut-bends-false-single.dxf", 40580, "b3e390aaa3203d3dea9ef0d460b8e4e191d17eca65af9de3f1a65af3ba68bc71"),
+        ("tray-arcs-etch-bends-true-roles.dxf", 42626, "516d488b761ce35f36cb1b471fb0a62c3d591d4bd3b20356a791aeeaafa39b80"),
+        ("tray-arcs-etch-bends-true-single.dxf", 41076, "e75c7d46d3acdf457e8ed5348b06b3c1559df5654438ce21b4747a31502e494b"),
+        ("tray-arcs-etch-bends-false-roles.dxf", 42104, "803655f658cb93ea37c5cd6e9d947a13b3dc86147a95676bc7f2ffc08139fe01"),
+        ("tray-arcs-etch-bends-false-single.dxf", 40580, "b3e390aaa3203d3dea9ef0d460b8e4e191d17eca65af9de3f1a65af3ba68bc71"),
         ("rule-bend-down-exact-bends-true-roles.dxf", 6391, "ee6762b7787eda81ac0b7abd6eaf3e431fd01b94df59d37aa71a9f115e0189ed"),
         ("rule-bend-down-exact-bends-false-single.dxf", 5594, "214a4e1b608e0cc9ec3d086205f62abe8b6e0ef40bbf63ea364b6cfafe69c86c"),
         ("rule-bend-down-arcs-bends-true-roles.dxf", 6391, "ee6762b7787eda81ac0b7abd6eaf3e431fd01b94df59d37aa71a9f115e0189ed"),
@@ -1510,7 +1582,7 @@ mod byte_regressions {
         ("rule-included-down-arcs-bends-true-roles.dxf", 6392, "39633cd4bc64acd74b780555a34bc82f69e18a488e6f235af83b18997afc80a8"),
         ("rule-included-down-arcs-bends-false-single.dxf", 5595, "a140e086be2f71ab5f444ac1d6391ca07dc7b95bb2daadd95cb82d9690047410"),
         ("pocket-and-engraved-text-exact.dxf", 22682, "38fc4126615bd9d16e36879e02a817403e7ad0224e271d8cb3fb6d75c05366d0"),
-        ("pocket-and-engraved-text-arcs.dxf", 39082, "39681b0c88211c04aff5ca864e7a5410523c77e18d77f3722778a884f881a321"),
+        ("pocket-and-engraved-text-arcs.dxf", 39081, "7f8384155fbae2d2f68727bb4047b859cc2ca07c3fdc948ff2161c332063b3cf"),
         ("perforation-exact.dxf", 9347, "2c5e585c5c7f61078304c1c1f7ba28395b28192b4c0131e90402967e9878ca7e"),
         ("perforation-arcs.dxf", 9347, "2c5e585c5c7f61078304c1c1f7ba28395b28192b4c0131e90402967e9878ca7e"),
         ("per-body-0-exact.dxf", 5867, "2cf53293bc9c3a146de20cc97ed04e2b3100bdca27dc08828727ff9e8bda0a67"),
@@ -1526,35 +1598,15 @@ mod byte_regressions {
         ("unicode-far-after-cap.txt", 163, "87709acb08a4e729b4480182419ad843ab2c7887fc73dd23bc86a3e86f35beaa"),
     ];
 
-    // The arc-fitted outputs whose last decimals differ on Ubuntu 24.04's glibc 2.39, the math
-    // library of CI's Native Linux tests: captured there in the ci profile (tangency-labs/solidcraft Actions run
-    // 44139450763, after #5321's nine-decimal numbers). The other 40 are the same
-    // on both. Keep exact (length, SHA-256) pairs: no numeric normalization or loose tolerance.
-    const UBUNTU_MATH_OUTPUTS: [ExpectedOutput; 13] = [
-        ("cubic-spline-arcs.dxf", 13550, "a8a828d9825d454b05b07a31f2aacbd83a93174acde634ff694131b8595c6398"),
-        ("degree-nine-arcs.dxf", 14320, "d084dab80a8da5d22f3b61dbe6e5fab94677e14da5eec4bde927a1fd27d31625"),
-        ("ellipse-arcs.dxf", 16674, "2042450483bee76a36d2e5b37e3a54511b97efab479a1fce8a0e8b9c220d0331"),
-        ("pocket-and-engraved-text-arcs.dxf", 39080, "0732cbc0dc9533c5eb27833ed78ed5db18cf0299d599a8c7cba062017913e41d"),
-        ("text-outlines-arcs.dxf", 25311, "300f58b5681ffe089b1f900f548da740b9aa16ba2f10f21a5e4b3a5c0bb8a7fb"),
-        ("tray-arcs-cut-bends-false-roles.dxf", 42104, "9c16c793111306b3ff290c1df312e74b0ccd984ff27a64f73c3152d32717ff88"),
-        ("tray-arcs-cut-bends-false-single.dxf", 40580, "82967c0891b4530b7d5baf7b7348eb1ef93a404d3e69324083b4609fce144bb3"),
-        ("tray-arcs-cut-bends-true-roles.dxf", 42626, "f650a184c9795df766c4c917a6617f4000eee6a7f6f779c67604b86c97ca706a"),
-        ("tray-arcs-cut-bends-true-single.dxf", 41076, "eee0e2d5a25faf63942bfa408257aad8c65f894bed6f65bb98cf4b96e13a7906"),
-        ("tray-arcs-etch-bends-false-roles.dxf", 42104, "7808677679865a0191f4a51a0591e640cc2d4b153633c9a0bcaa418490d856e6"),
-        ("tray-arcs-etch-bends-false-single.dxf", 40580, "82967c0891b4530b7d5baf7b7348eb1ef93a404d3e69324083b4609fce144bb3"),
-        ("tray-arcs-etch-bends-true-roles.dxf", 42626, "85f4af3fdf6d6818af84a466850642a2158de48ce5678e7629b4072607650eed"),
-        ("tray-arcs-etch-bends-true-single.dxf", 41076, "eee0e2d5a25faf63942bfa408257aad8c65f894bed6f65bb98cf4b96e13a7906"),
-    ];
-
     struct BytePins {
-        expected: &'static [ExpectedOutput; 53],
+        expected: &'static [ExpectedOutput; 54],
         next: usize,
         // Every changed case, so one run on a new platform reports its whole set.
         changed: Vec<String>,
     }
 
     impl BytePins {
-        fn new(expected: &'static [ExpectedOutput; 53]) -> Self {
+        fn new(expected: &'static [ExpectedOutput; 54]) -> Self {
             Self { expected, next: 0, changed: Vec::new() }
         }
 
@@ -1564,10 +1616,7 @@ mod byte_regressions {
                 self.expected.get(self.next).unwrap_or_else(|| panic!("unexpected extra original-output case: {name}"));
             assert_eq!(name, expected_name, "original-output case {} changed order or name", self.next + 1);
             let actual_sha256 = format!("{:x}", Sha256::digest(bytes));
-            let primary_matches = bytes.len() == expected_len && actual_sha256 == expected_sha256;
-            let platform_matches =
-                UBUNTU_MATH_OUTPUTS.iter().any(|&(case, len, digest)| case == name && bytes.len() == len && actual_sha256 == digest);
-            if !(primary_matches || platform_matches) {
+            if !(bytes.len() == expected_len && actual_sha256 == expected_sha256) {
                 self.changed.push(format!("(\"{name}\", {}, \"{actual_sha256}\"),", bytes.len()));
             }
             self.next += 1;
@@ -1628,6 +1677,50 @@ mod byte_regressions {
     }
 
     #[test]
+    #[ignore = "bench for #25225: arc-fitted DXF export and the flat pattern, sampled against proved fits"]
+    fn bench_arc_fit_sampled_against_proved() {
+        let median = |mut ms: Vec<f64>| {
+            ms.sort_by(f64::total_cmp);
+            ms[ms.len() / 2]
+        };
+        let mut spline = plate_with(&[
+            ("sketch.spline.fit_point", json!({"points": [[20, 15], [40, 45], [65, 40], [85, 20]]})),
+            ("sketch.line", json!({"points": [[85, 20], [20, 15]]})),
+        ]);
+        let mut text = plate_with(&[("sketch.text", json!({"text": "AB", "at": [30, 20], "height": 12}))]);
+        let mut nine = g4_plate();
+        for (what, s) in [("cubic spline", &mut spline), ("degree nine", &mut nine), ("text AB", &mut text)] {
+            for (op, flat) in [("DXF export (arcs)", false), ("flat pattern summary", true)] {
+                let mut line = format!("BENCH {what}, {op}:");
+                // The design's own "Certify geometry", as the application follows it; the two
+                // alternate in every round so the machine's load falls on both alike.
+                let mut once = |on: bool| {
+                    run(s, "document.certify_geometry", json!({"on": on}));
+                    let t = std::time::Instant::now();
+                    solidcraft_kernel::rigor::following_designs(|| {
+                        if flat {
+                            run(s, "sheet.flat_pattern", json!({"summary": true}));
+                        } else {
+                            export(s, json!({"curves": "arcs"}));
+                        }
+                    });
+                    t.elapsed().as_secs_f64() * 1e3
+                };
+                once(false);
+                once(true);
+                let (mut off, mut on) = (Vec::new(), Vec::new());
+                for _ in 0..31 {
+                    off.push(once(false));
+                    on.push(once(true));
+                }
+                let (off, on) = (median(off), median(on));
+                line.push_str(&format!(" sampled {off:.3} ms proved {on:.3} ms ({:+.1} %)", (on / off - 1.0) * 100.0));
+                println!("{line}");
+            }
+        }
+    }
+
+    #[test]
     fn flat_export_preserves_original_bytes() {
         let mut capture = BytePins::new(&EXPECTED_OUTPUTS);
 
@@ -1655,7 +1748,11 @@ mod byte_regressions {
             ("sketch.line", json!({"points": [[85, 20], [20, 15]]})),
         ]);
         assert!(count(&entities(&export(&mut spline, json!({}))), "SPLINE") > 0);
-        modes(&mut capture, "cubic-spline", &mut spline);
+        // As the application exports it with "Certify geometry" off (a new design): the sampled
+        // fit, main's bytes. Certified (the test thread's rigor), the proved fit: the same pieces,
+        // so the same bytes.
+        solidcraft_kernel::rigor::following_designs(|| modes(&mut capture, "cubic-spline", &mut spline));
+        capture.dxf("cubic-spline-certified-arcs", &export(&mut spline, json!({"curves": "arcs"})));
         modes(&mut capture, "degree-nine", &mut g4_plate());
 
         let mut text = plate_with(&[("sketch.text", json!({"text": "AB", "at": [30, 20], "height": 12}))]);
@@ -1791,7 +1888,7 @@ mod byte_regressions {
 /// The generic recognizer and its tests are not relaxed by these flat-pattern rules.
 mod caller_circle_compatibility {
     use super::*;
-    use solidcore_record::Loop2;
+    use cad_values::Loop2;
     use solidcraft_io::{DxfPathStyle, DxfShape};
 
     fn halves(center: Vec2, radius: f64, second_center: Vec2, second_radius: f64) -> Loop2 {
@@ -1830,6 +1927,23 @@ mod caller_circle_compatibility {
             assert!(shapes.iter().all(|s| matches!(s, DxfShape::Arc { .. })), "{style:?}: {shapes:?}");
         }
     }
+    #[test]
+    fn summary_outline_uses_lines_and_arcs_for_a_free_form_contour() {
+        let lp = Loop2 {
+            segs: vec![
+                Seg2::Conic { a: Vec2::new(15.0, 0.0), apex: Vec2::new(15.0, 8.0), b: Vec2::new(0.0, 8.0), w: std::f64::consts::FRAC_1_SQRT_2 },
+                Seg2::Line { a: Vec2::new(0.0, 8.0), b: Vec2::new(0.0, 0.0) },
+                Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(15.0, 0.0) },
+            ],
+        };
+        let summary = serde_json::to_value(super::super::summary_outline_shape(&lp).unwrap()).unwrap();
+        let segments = summary["segments"].as_array().unwrap();
+        assert!(segments.iter().all(|s| s.get("line").is_some() || s.get("arc").is_some()), "{summary}");
+        assert!(segments.iter().any(|s| s.get("arc").is_some()), "{summary}");
+        let full = serde_json::to_value(super::super::loop_shape(&lp)).unwrap();
+        assert!(full["segments"][0].get("polyline").is_some());
+    }
+
     #[test]
     fn trimmed_cap_support_witness_is_one_flat_circle_but_not_a_generic_circle() {
         // Captured source supports from the existing original regression, not new expected output.
@@ -1922,7 +2036,7 @@ mod caller_circle_compatibility {
 // support-identity and per-piece representation checks.
 #[test]
 fn legacy_caller_circle_keeps_an_admitted_sub_writer_precision_arc() {
-    use solidcore_record::Loop2;
+    use cad_values::Loop2;
     use solidcraft_io::{DxfPath, DxfPathStyle, DxfShape, path_shapes};
 
     let center = Vec2::ZERO;
